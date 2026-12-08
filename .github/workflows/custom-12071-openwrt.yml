@@ -52,16 +52,12 @@ jobs:
         run: |
           mkdir -p /tmp/sdk /tmp/custom-apks
           cd /tmp/sdk
-          SDK_URL="https://downloads.openwrt.org/releases/${OPENWRT_VER}/targets/armsr/armv8/openwrt-sdk-${OPENWRT_VER}-armsr-armv8_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
-          wget -q --show-progress "$SDK_URL" -O sdk.tar.zst || \
-            (wget -q "https://downloads.openwrt.org/releases/25.12.6/targets/armsr/armv8/" -O index.html && \
-            REAL_SDK=$(grep -oE 'openwrt-sdk-[^"]+\.tar\.(zst|xz)' index.html | head -n1) && \
-            wget -q "https://downloads.openwrt.org/releases/25.12.6/targets/armsr/armv8/${REAL_SDK}" -O sdk.tar.zst)
+          wget -q "https://downloads.openwrt.org/releases/${OPENWRT_VER}/targets/armsr/armv8/" -O index.html
+          REAL_SDK=$(grep -oE 'openwrt-sdk-[^"]+\.tar\.(zst|xz)' index.html | head -n1)
+          wget -q --show-progress "https://downloads.openwrt.org/releases/${OPENWRT_VER}/targets/armsr/armv8/${REAL_SDK}" -O sdk.tar.zst
           tar --use-compress-program=unzstd -xf sdk.tar.zst --strip-components=1
 
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
-
+          # 拉取全部指定应用的最新 Git 源码
           mkdir -p package/custom
           git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall.git package/custom/passwall-luci
           git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git package/custom/passwall-packages
@@ -69,21 +65,34 @@ jobs:
           git clone --depth 1 https://github.com/destan19/OpenAppFilter.git package/custom/OpenAppFilter
           git clone --depth 1 https://github.com/lisaac/luci-app-dockerman.git package/custom/luci-app-dockerman
           git clone --depth 1 https://github.com/tty228/luci-app-wechatpush.git package/custom/luci-app-wechatpush
+          git clone --depth 1 https://github.com/brvphoenix/wrtbwmon.git package/custom/wrtbwmon
           git clone --depth 1 https://github.com/linkease/ddnsto-openwrt.git package/custom/ddnsto-openwrt
 
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
+          # 按需安装官方 feeds 依赖（避免全量安装导致 nginx 循环依赖和超时）
+          ./scripts/feeds update packages luci routing
+          ./scripts/feeds install -d y luci-base luci-compat luci-lua-runtime libuci-lua \
+            btop coremark dockerd docker containerd ttyd curl unzip ca-bundle \
+            kmod-nft-tproxy kmod-nft-socket kmod-tun ipset dnsmasq-full
 
           cat << 'EOF' >> .config
           CONFIG_TARGET_armsr=y
           CONFIG_TARGET_armsr_armv8=y
           CONFIG_PACKAGE_luci-app-passwall=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SingBox=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_ChinaDNS_NG=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Hysteria=y
           CONFIG_PACKAGE_luci-app-homeproxy=y
+          CONFIG_PACKAGE_sing-box=y
           CONFIG_PACKAGE_luci-app-oaf=y
           CONFIG_PACKAGE_appfilter=y
           CONFIG_PACKAGE_kmod-oaf=y
           CONFIG_PACKAGE_luci-app-dockerman=y
+          CONFIG_PACKAGE_dockerd=y
+          CONFIG_PACKAGE_docker=y
+          CONFIG_PACKAGE_containerd=y
           CONFIG_PACKAGE_luci-app-wechatpush=y
+          CONFIG_PACKAGE_wrtbwmon=y
           CONFIG_PACKAGE_luci-app-ddnsto=y
           CONFIG_PACKAGE_ddnsto=y
           CONFIG_PACKAGE_btop=y
@@ -91,18 +100,39 @@ jobs:
           EOF
 
           make defconfig
-          make -j$(nproc) \
-            package/custom/passwall-luci/compile \
-            package/custom/passwall-packages/compile \
-            package/custom/homeproxy/compile \
-            package/custom/OpenAppFilter/compile \
-            package/custom/luci-app-dockerman/compile \
-            package/custom/luci-app-wechatpush/compile \
-            package/custom/ddnsto-openwrt/compile \
-            package/feeds/packages/btop/compile \
-            package/feeds/packages/coremark/compile V=s || true
 
+          # 使用 OpenWrt SDK 标准的包名映射方式逐个编译
+          PKGS=(
+            luci-app-passwall
+            xray-core
+            sing-box
+            chinadns-ng
+            hysteria
+            luci-app-homeproxy
+            luci-app-oaf
+            appfilter
+            kmod-oaf
+            luci-app-dockerman
+            dockerd
+            docker
+            containerd
+            wrtbwmon
+            luci-app-wechatpush
+            luci-app-ddnsto
+            ddnsto
+            btop
+            coremark
+          )
+
+          for pkg in "${PKGS[@]}"; do
+            echo ">>> 正在编译包: $pkg"
+            make -j$(nproc) "package/${pkg}/compile" || echo "!!! 警告: $pkg 编译跳过或已在依赖中完成"
+          done
+
+          mkdir -p bin/packages
           find bin/packages -type f \( -name "*.apk" -o -name "*.ipk" \) -exec cp -v {} /tmp/custom-apks/ \;
+          echo "=== 最终成功打包的插件与组件清单 ==="
+          ls -lh /tmp/custom-apks/
 
       - name: 4. 修改 android-install.sh 与热点默认值为 CHANNEL=149, COUNTRY=CN
         run: |
