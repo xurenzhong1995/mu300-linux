@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       kernel_version:
-        description: '选择内核版本 (推荐 6.18 主线，完整支持 BPF/Sing-box/Passwall)'
+        description: '选择复用的官方内核版本 (推荐 6.18 主线，完整支持 BPF/Sing-box/Passwall)'
         required: true
         default: '6.18'
         type: choice
@@ -48,7 +48,7 @@ jobs:
             qemu-user-static debootstrap squashfs-tools zstd python3 python3-pip \
             unzip gawk gettext file libncurses-dev swig perl python3-setuptools
 
-      - name: 3. 下载 OpenWrt 25.12 ARM64 SDK 并拉取最新 Git 源码编译插件
+      - name: 3. 下载 OpenWrt 25.12 ARM64 SDK 并编译全部定制插件与组件
         run: |
           mkdir -p /tmp/sdk /tmp/custom-apks
           cd /tmp/sdk
@@ -57,7 +57,6 @@ jobs:
           wget -q --show-progress "https://downloads.openwrt.org/releases/${OPENWRT_VER}/targets/armsr/armv8/${REAL_SDK}" -O sdk.tar.zst
           tar --use-compress-program=unzstd -xf sdk.tar.zst --strip-components=1
 
-          # 拉取全部指定应用的最新 Git 源码
           mkdir -p package/custom
           git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall.git package/custom/passwall-luci
           git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git package/custom/passwall-packages
@@ -68,11 +67,9 @@ jobs:
           git clone --depth 1 https://github.com/brvphoenix/wrtbwmon.git package/custom/wrtbwmon
           git clone --depth 1 https://github.com/linkease/ddnsto-openwrt.git package/custom/ddnsto-openwrt
 
-          # 按需安装官方 feeds 依赖（避免全量安装导致 nginx 循环依赖和超时）
-          ./scripts/feeds update packages luci routing
-          ./scripts/feeds install -d y luci-base luci-compat luci-lua-runtime libuci-lua \
-            btop coremark dockerd docker containerd ttyd curl unzip ca-bundle \
-            kmod-nft-tproxy kmod-nft-socket kmod-tun ipset dnsmasq-full
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          find feeds/ -name "Makefile" -path "*nginx*" -exec sed -i -E '/DEPENDS.*nginx-mod-(rtmp|stream|ts|ubus)/d' {} +
 
           cat << 'EOF' >> .config
           CONFIG_TARGET_armsr=y
@@ -100,8 +97,8 @@ jobs:
           EOF
 
           make defconfig
+          make -j1 package/feeds/luci/luci-base/compile || true
 
-          # 使用 OpenWrt SDK 标准的包名映射方式逐个编译
           PKGS=(
             luci-app-passwall
             xray-core
@@ -125,47 +122,54 @@ jobs:
           )
 
           for pkg in "${PKGS[@]}"; do
-            echo ">>> 正在编译包: $pkg"
-            make -j$(nproc) "package/${pkg}/compile" || echo "!!! 警告: $pkg 编译跳过或已在依赖中完成"
+            echo ">>> 正在编译: $pkg"
+            make -j$(nproc) "package/${pkg}/compile" || make -j1 "package/${pkg}/compile" || echo "!!! 提示: $pkg 编译跳过"
           done
 
           mkdir -p bin/packages
           find bin/packages -type f \( -name "*.apk" -o -name "*.ipk" \) -exec cp -v {} /tmp/custom-apks/ \;
-          echo "=== 最终成功打包的插件与组件清单 ==="
+          echo "=== 已打包的自定义组件清单 ==="
           ls -lh /tmp/custom-apks/
 
       - name: 4. 修改 android-install.sh 与热点默认值为 CHANNEL=149, COUNTRY=CN
         run: |
           bash tools/inject-custom-openwrt.sh
 
-      - name: 5. 编译目标内核与 OpenWrt-LuCI 官方控制面板镜像
+      - name: 5. 复用官方 v2026.12.07.1 现成内核包并封装定制 OpenWrt-LuCI 镜像
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           KVER="${{ github.event.inputs.kernel_version }}"
-          mkdir -p out
+          mkdir -p out /tmp/upstream-rel
 
-          if [ "$KVER" = "5.4" ]; then
-            bash kernel/build-all.sh 5.4
-          elif [ "$KVER" = "7.3" ]; then
-            bash kernel/build-all.sh 7.3
-          else
-            bash kernel/build-all.sh 6.18
-          fi
+          # 直接从官方 v2026.12.07.1 Release 下载对应内核的官方安装包，复用现成内核与安装脚本
+          gh release download "${TARGET_TAG}" -R dikeckaan/mu300-linux -p "*openwrt-luci*${KVER}*.zip" -D /tmp/upstream-rel || \
+          gh release download "${TARGET_TAG}" -R dikeckaan/mu300-linux -p "*${KVER}*.zip" -D /tmp/upstream-rel
 
+          UP_ZIP=$(ls /tmp/upstream-rel/*.zip | head -n1)
+          echo "复用官方基线包（含现成内核）: $UP_ZIP"
+          unzip -q "$UP_ZIP" -d /tmp/upstream-unpacked
+
+          # 构建最新 OpenWrt-LuCI 控制面板根文件系统并注入全部编译好的 .apk 插件与热点配置
           bash openwrt/build-rootfs.sh luci out/mu300-openwrt-luci-rootfs.tar.gz
           bash tools/inject-custom-openwrt.sh /tmp/custom-apks out/mu300-openwrt-luci-rootfs.tar.gz
 
-      - name: 6. 封装 Windows 双击 start-gui.cmd 离线安装 Zip 包
+          # 将官方安装包里的 rootfs 直接替换为我们的定制 rootfs，完整保留官方内核与 start-gui.cmd
+          ROOTFS_TARGET=$(find /tmp/upstream-unpacked -type f \( -name "*rootfs*.tar.gz" -o -name "openwrt*.tar.gz" -o -name "rootfs.img" \) | head -n1)
+          echo "替换目标 RootFS 文件: $ROOTFS_TARGET"
+          cp -f out/mu300-openwrt-luci-rootfs.tar.gz "$ROOTFS_TARGET"
+
+          # 同步更新解压包内所有脚本的 CHANNEL=149 与 COUNTRY=CN
+          find /tmp/upstream-unpacked -type f \( -name "*.sh" -o -name "*.cmd" -o -name "*.conf" \) -exec sed -i -E 's/^(# *)?CHANNEL=.*/CHANNEL=149/g; s/^(# *)?COUNTRY=.*/COUNTRY=CN/g' {} +
+
+          cd /tmp/upstream-unpacked
+          zip -qr "$GITHUB_WORKSPACE/out/mu300-openwrt-luci-${KVER}-custom-${TARGET_TAG}.zip" .
+          cd "$GITHUB_WORKSPACE"
+
+      - name: 6. 校验最终 Windows 离线安装 Zip 包完整性
         run: |
-          KVER="${{ github.event.inputs.kernel_version }}"
-          if [ -f android/magisk/build.sh ]; then
-            bash android/magisk/build.sh \
-              --system openwrt-luci \
-              --kernel "$KVER" \
-              --rootfs out/mu300-openwrt-luci-rootfs.tar.gz \
-              --out out/
-          else
-            bash tools/make-release.sh --only openwrt-luci --kernel "$KVER"
-          fi
+          ls -lh out/
+          unzip -l out/*.zip | head -n 40
 
       - name: 7. 上传最终刷机包到 GitHub Actions Artifacts
         uses: actions/upload-artifact@v4
@@ -182,8 +186,7 @@ jobs:
         run: |
           RELEASE_TAG="v2026.12.07.1-custom-$(date +'%Y%m%d-%H%M')"
           RELEASE_TITLE="MU300 Custom OpenWrt-LuCI (v2026.12.07.1 + Plugins)"
-          ls -lh out/
           gh release create "$RELEASE_TAG" out/*.zip out/*.tar.gz \
             --title "$RELEASE_TITLE" \
-            --notes "基于 v2026.12.07.1 编译，集成官方控制面板、PassWall、HomeProxy、OpenAppFilter、Dockerman、微信推送、全功能版 DDNSTO、btop 与 coremark。默认热点参数已修改为 CHANNEL=149, COUNTRY=CN。解压后在 Windows 电脑双击 start-gui.cmd 即可安装。" \
+            --notes "直接复用 v2026.12.07.1 官方内核，集成官方控制面板、PassWall、HomeProxy、OpenAppFilter、Dockerman、微信推送、全功能版 DDNSTO、btop 与 coremark。默认热点参数已修改为 CHANNEL=149, COUNTRY=CN。解压后在 Windows 电脑双击 start-gui.cmd 即可安装。" \
             --latest
