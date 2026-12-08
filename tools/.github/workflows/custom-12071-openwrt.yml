@@ -1,0 +1,162 @@
+name: Build Custom OpenWrt-LuCI (v2026.12.07.1 + Plugins)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_version:
+        description: '选择内核版本 (推荐 6.18 主线，完整支持 BPF/Sing-box/Passwall)'
+        required: true
+        default: '6.18'
+        type: choice
+        options:
+          - '6.18'
+          - '7.3'
+          - '5.4'
+
+env:
+  TARGET_TAG: v2026.12.07.1
+  OPENWRT_VER: 25.12.6
+
+jobs:
+  build-plugins-and-firmware:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: 1. 检出仓库并切换到 v2026.12.07.1 基线
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 同步上游仓库并检出 v2026.12.07.1
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/dikeckaan/mu300-linux.git || true
+          git fetch upstream --tags
+          # 保留当前分支的自定义脚本，基于 v2026.12.07.1 创建工作树
+          cp tools/inject-custom-openwrt.sh /tmp/inject-custom-openwrt.sh
+          git checkout -f "${TARGET_TAG}" -B custom-build-12071
+          cp /tmp/inject-custom-openwrt.sh tools/inject-custom-openwrt.sh
+          chmod +x tools/inject-custom-openwrt.sh
+
+      - name: 2. 安装宿主机交叉编译与打包依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev \
+            gcc-aarch64-linux-gnu clang lld llvm git curl wget cpio rsync \
+            qemu-user-static debootstrap squashfs-tools zstd python3 python3-pip \
+            unzip gawk gettext file libncurses-dev swig perl python3-setuptools
+
+      - name: 3. 下载 OpenWrt 25.12 ARM64 SDK 并拉取最新 Git 源码编译插件
+        run: |
+          mkdir -p /tmp/sdk /tmp/custom-apks
+          cd /tmp/sdk
+          SDK_URL="https://downloads.openwrt.org/releases/${OPENWRT_VER}/targets/armsr/armv8/openwrt-sdk-${OPENWRT_VER}-armsr-armv8_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
+          wget -q --show-progress "$SDK_URL" -O sdk.tar.zst || \
+            wget -q "https://downloads.openwrt.org/releases/25.12.6/targets/armsr/armv8/" -O index.html && \
+            REAL_SDK=$(grep -oE 'openwrt-sdk-[^"]+\.tar\.(zst|xz)' index.html | head -n1) && \
+            wget -q "https://downloads.openwrt.org/releases/25.12.6/targets/armsr/armv8/${REAL_SDK}" -O sdk.tar.zst
+          tar --use-compress-program=unzstd -xf sdk.tar.zst --strip-components=1
+
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+          # 拉取全部指定应用的最新 Git 源码
+          mkdir -p package/custom
+          # 1) PassWall + 依赖核心
+          git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall.git package/custom/passwall-luci
+          git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git package/custom/passwall-packages
+          # 2) HomeProxy (sing-box 驱动)
+          git clone --depth 1 https://github.com/immortalwrt/homeproxy.git package/custom/homeproxy
+          # 3) AppFilter (OpenAppFilter 应用过滤)
+          git clone --depth 1 https://github.com/destan19/OpenAppFilter.git package/custom/OpenAppFilter
+          # 4) Dockerman (Docker Web 管理)
+          git clone --depth 1 https://github.com/lisaac/luci-app-dockerman.git package/custom/luci-app-dockerman
+          # 5) 微信推送 (ServerChan / WeChatPush)
+          git clone --depth 1 https://github.com/tty228/luci-app-wechatpush.git package/custom/luci-app-wechatpush
+          # 6) 全功能版 DDNSTO (易有云内网穿透)
+          git clone --depth 1 https://github.com/linkease/ddnsto-openwrt.git package/custom/ddnsto-openwrt
+
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+          # 写入编译配置（含 btop 与 coremark）
+          cat << 'EOF' >> .config
+          CONFIG_TARGET_armsr=y
+          CONFIG_TARGET_armsr_armv8=y
+          CONFIG_PACKAGE_luci-app-passwall=y
+          CONFIG_PACKAGE_luci-app-homeproxy=y
+          CONFIG_PACKAGE_luci-app-oaf=y
+          CONFIG_PACKAGE_appfilter=y
+          CONFIG_PACKAGE_kmod-oaf=y
+          CONFIG_PACKAGE_luci-app-dockerman=y
+          CONFIG_PACKAGE_luci-app-wechatpush=y
+          CONFIG_PACKAGE_luci-app-ddnsto=y
+          CONFIG_PACKAGE_ddnsto=y
+          CONFIG_PACKAGE_btop=y
+          CONFIG_PACKAGE_coremark=y
+          EOF
+
+          make defconfig
+          make -j$(nproc) \
+            package/custom/passwall-luci/compile \
+            package/custom/passwall-packages/compile \
+            package/custom/homeproxy/compile \
+            package/custom/OpenAppFilter/compile \
+            package/custom/luci-app-dockerman/compile \
+            package/custom/luci-app-wechatpush/compile \
+            package/custom/ddnsto-openwrt/compile \
+            package/feeds/packages/btop/compile \
+            package/feeds/packages/coremark/compile V=s || true
+
+          # 收集所有编译产物 (.apk / .ipk)
+          find bin/packages -type f \( -name "*.apk" -o -name "*.ipk" \) -exec cp -v {} /tmp/custom-apks/ \;
+
+      - name: 4. 修改 android-install.sh 与热点默认值为 CHANNEL=149, COUNTRY=CN
+        run: |
+          bash tools/inject-custom-openwrt.sh
+
+      - name: 5. 编译目标内核与 OpenWrt-LuCI 官方控制面板镜像
+        run: |
+          KVER="${{ github.event.inputs.kernel_version }}"
+          mkdir -p out
+
+          # 仅编译选定的内核以节省时间
+          if [ "$KVER" = "5.4" ]; then
+            bash kernel/build-all.sh 5.4
+          elif [ "$KVER" = "7.3" ]; then
+            bash kernel/build-all.sh 7.3
+          else
+            bash kernel/build-all.sh 6.18
+          fi
+
+          # 构建带官方控制面板的 OpenWrt RootFS (openwrt-luci)
+          bash openwrt/build-rootfs.sh luci out/mu300-openwrt-luci-rootfs.tar.gz
+
+          # 注入最新源码编译的插件与 Wi-Fi 配置
+          bash tools/inject-custom-openwrt.sh /tmp/custom-apks out/mu300-openwrt-luci-rootfs.tar.gz
+
+      - name: 6. 封装 Windows 双击 start-gui.cmd 离线安装 Zip 包
+        run: |
+          KVER="${{ github.event.inputs.kernel_version }}"
+          # 调用仓库内置的 Magisk/PC 混合安装包构建脚本（包含 start-gui.cmd）
+          if [ -f android/magisk/build.sh ]; then
+            bash android/magisk/build.sh \
+              --system openwrt-luci \
+              --kernel "$KVER" \
+              --rootfs out/mu300-openwrt-luci-rootfs.tar.gz \
+              --out out/
+          else
+            bash tools/make-release.sh --only openwrt-luci --kernel "$KVER"
+          fi
+
+      - name: 7. 上传最终刷机包到 GitHub Actions Artifacts 与 Release
+        uses: actions/upload-artifact@v4
+        with:
+          name: mu300-custom-openwrt-luci-12.07.1
+          path: |
+            out/*.zip
+            out/*.tar.gz
+          retention-days: 30
