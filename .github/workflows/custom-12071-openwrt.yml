@@ -160,3 +160,17 @@ jobs:
             out/*.zip
             out/*.tar.gz
           retention-days: 30
+          - name: 8. 自动发布固件到 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RELEASE_TAG="v2026.12.07.1-custom-$(date +'%Y%m%d-%H%M')"
+          RELEASE_TITLE="MU300 Custom OpenWrt-LuCI (v2026.12.07.1 + Plugins)"
+
+          # 检查 out/ 下是否存在编译产物
+          ls -lh out/
+
+          gh release create "$RELEASE_TAG" out/*.zip out/*.tar.gz \
+            --title "$RELEASE_TITLE" \
+            --notes "基于 v2026.12.07.1 编译，集成官方控制面板、PassWall、HomeProxy、OpenAppFilter、Dockerman、微信推送、全功能版 DDNSTO、btop 与 coremark。默认热点参数已修改为 CHANNEL=149, COUNTRY=CN。解压后在 Windows 电脑双击 start-gui.cmd 即可安装。" \
+            --latest
